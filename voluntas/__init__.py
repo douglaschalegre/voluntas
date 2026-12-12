@@ -12,7 +12,7 @@ Main exports:
 - Belief, BeliefSet, Desire, DesireStatus, Intention, Plan: Core schemas
 """
 
-__version__ = "0.1.3"
+__version__ = "0.2.0"
 
 # Main agent class
 from voluntas.agent import BDI
