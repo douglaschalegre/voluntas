@@ -94,9 +94,12 @@ describes the commitment adopted to pursue that goal. The original request
 remains available to the executor and to the desire satisfaction check.
 `ACHIEVED` is the agent's judgment. Verify artifacts separately.
 
-The existing step and desire assessments return a validated `status` and a
+### Migrating from 0.1.x to 0.2.0
+
+The step and desire assessments return a validated `status` and a
 nonempty `reason`. These replace the old `success` and `satisfied` response
-fields. No separate call generates trace labels.
+fields. If you supply model responses in tests or integrations, return both
+fields and use the status values below. No separate call generates trace labels.
 
 - The step assessor returns `SUCCEEDED`, `INCOMPLETE` or `BLOCKED`.
   Only a concrete obstacle warrants `BLOCKED`. Partial work or insufficient
