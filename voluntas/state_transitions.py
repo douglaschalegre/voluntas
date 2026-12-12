@@ -1,8 +1,10 @@
 """Shared desire lifecycle transitions for intentions and desires."""
 
+import sys
 from typing import TYPE_CHECKING, Literal
 
-from voluntas._utils import bcolors
+from voluntas.audit import brief, statement
+from voluntas.deliberation import deliberate
 from voluntas.logging import format_beliefs_for_context, log_states
 from voluntas.prompts import build_desire_satisfaction_prompt
 from voluntas.schemas import DesireSatisfactionResult, DesireStatus
@@ -29,7 +31,9 @@ def update_desire_status(
             continue
 
         if force or desire.status != status:
-            desire.update_status(status, lambda **kwargs: log_states(agent, **kwargs))
+            desire.update_status(
+                status, lambda **kwargs: agent.verbose and log_states(agent, **kwargs)
+            )
         return True
 
     return False
@@ -82,7 +86,7 @@ def _format_intention_history(intention: "Intention") -> str:
 async def assess_desire_satisfaction(
     agent: "BDI",
     intention: "Intention",
-) -> DesireSatisfactionResult:
+) -> DesireSatisfactionResult | None:
     """Run the narrow semantic check for whether a desire is satisfied."""
     desire = _find_desire(agent, intention.desire_id)
     prompt = build_desire_satisfaction_prompt(
@@ -95,20 +99,20 @@ async def assess_desire_satisfaction(
     )
 
     try:
-        assessment_result = await agent.run(
+        assessment_result = await deliberate(
+            agent,
             prompt,
             output_type=DesireSatisfactionResult,
         )
     except Exception as error:
-        reason = f"Desire satisfaction assessment failed: {error}"
-        print(f"{bcolors.WARNING}  {reason}{bcolors.ENDC}")
-        return DesireSatisfactionResult(satisfied=False, reason=reason)
+        print(f"Desire assessment failed: {error}", file=sys.stderr)
+        return None
 
-    if not assessment_result or not assessment_result.output:
-        return DesireSatisfactionResult(
-            satisfied=False,
-            reason="Desire satisfaction assessment returned no result.",
-        )
+    if not assessment_result or not isinstance(
+        assessment_result.output, DesireSatisfactionResult
+    ):
+        print("Desire assessment returned no valid verdict.", file=sys.stderr)
+        return None
 
     return assessment_result.output
 
@@ -119,28 +123,25 @@ async def complete_intention_and_update_desire(
 ) -> bool:
     """Apply lifecycle rules after a full Intention completes."""
     assessment = await assess_desire_satisfaction(agent, intention)
-    reason = assessment.reason or "No reason provided."
-
-    if assessment.satisfied:
-        removed_count = _remove_active_intention_for_desire(
-            agent, intention.desire_id
-        )
-        update_desire_status(agent, intention.desire_id, DesireStatus.ACHIEVED)
-        print(
-            f"{bcolors.DESIRE}  Desire '{intention.desire_id}' satisfied. "
-            f"Removed {removed_count} runnable intention(s). Reason: {reason}{bcolors.ENDC}"
-        )
+    desire = _find_desire(agent, intention.desire_id)
+    if desire is None:
+        raise ValueError("Active intention references an unknown desire")
+    desire.last_assessment = assessment
+    achieved = assessment is not None and assessment.status == "ACHIEVED"
+    if achieved:
+        update_desire_status(agent, desire.id, DesireStatus.ACHIEVED)
+        if remove_intention(agent, intention) == "current":
+            print("INTENTION [COMPLETED]")
+    else:
+        intention.active_plan.fail()
+        update_desire_status(agent, desire.id, DesireStatus.ACTIVE)
+        if agent.active_intention is intention:
+            print("INTENTION [RETAINED]")
+    if assessment is not None:
+        print(f"DESIRE [{assessment.status}] {statement(assessment.reason)}")
+    if agent.verbose:
         log_states(agent, ["intentions", "desires"])
-        return True
-
-    intention.active_plan.fail()
-    update_desire_status(agent, intention.desire_id, DesireStatus.ACTIVE)
-    print(
-        f"{bcolors.DESIRE}  Desire '{intention.desire_id}' is not satisfied; retaining its Intention for Plan repair or replacement. Reason: {reason}{bcolors.ENDC}"
-    )
-
-    log_states(agent, ["intentions", "desires"])
-    return False
+    return achieved
 
 
 def replan_desire_for_intention(
@@ -151,13 +152,11 @@ def replan_desire_for_intention(
 ) -> None:
     """Clear runnable work for an intention's Desire and return it to planning."""
     intention.active_plan.fail()
-    removed_count = _remove_active_intention_for_desire(agent, intention.desire_id)
+    _remove_active_intention_for_desire(agent, intention.desire_id)
     update_desire_status(agent, intention.desire_id, DesireStatus.PENDING)
-    print(
-        f"{bcolors.DESIRE}  Desire '{intention.desire_id}' returned to PENDING for replanning. "
-        f"Removed {removed_count} runnable intention(s). Reason: {reason}{bcolors.ENDC}"
-    )
-    log_states(agent, ["intentions", "desires"])
+    print(f"DESIRE [PENDING] {brief(reason)}")
+    if agent.verbose:
+        log_states(agent, ["intentions", "desires"])
 
 
 def fail_desire_for_intention(
@@ -168,13 +167,11 @@ def fail_desire_for_intention(
 ) -> None:
     """Fail an intention's Desire and clear all runnable work for it."""
     intention.active_plan.fail()
-    removed_count = _remove_active_intention_for_desire(agent, intention.desire_id)
+    _remove_active_intention_for_desire(agent, intention.desire_id)
     update_desire_status(agent, intention.desire_id, DesireStatus.FAILED)
-    print(
-        f"{bcolors.DESIRE}  Desire '{intention.desire_id}' marked FAILED. "
-        f"Removed {removed_count} runnable intention(s). Reason: {reason}{bcolors.ENDC}"
-    )
-    log_states(agent, ["intentions", "desires"])
+    print(f"DESIRE [FAILED] {brief(reason)}")
+    if agent.verbose:
+        log_states(agent, ["intentions", "desires"])
 
 
 def finalize_current_intention(
@@ -192,7 +189,8 @@ def finalize_current_intention(
         force=force_status_update,
     )
     remove_intention(agent, intention)
-    log_states(agent, ["intentions", "desires"])
+    if agent.verbose:
+        log_states(agent, ["intentions", "desires"])
 
 
 __all__ = [

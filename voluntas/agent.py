@@ -4,11 +4,13 @@ This module contains the main BDI agent class that orchestrates all BDI componen
 beliefs, desires, intentions, planning, execution, and monitoring.
 """
 
-from collections.abc import Sequence
+import sys
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any, Generic, List, Optional, TypeVar, overload
 
-from pydantic_ai import Agent, models, usage as _usage
+from pydantic_ai import Agent, models
+from pydantic_ai import usage as _usage
 from pydantic_ai.agent import (
     AgentMetadata,
     EventStreamHandler,
@@ -24,6 +26,18 @@ from pydantic_ai.tools import BuiltinToolFunc, DeferredToolResults
 from pydantic_ai.toolsets import AbstractToolset
 
 from voluntas._utils import bcolors
+from voluntas.audit import log_operations
+from voluntas.belief_updates import update_beliefs_from_desire_extraction
+from voluntas.cycle import bdi_cycle
+from voluntas.deliberation import deliberate
+from voluntas.errors import is_validation_output_error
+from voluntas.execution import execute_intentions
+from voluntas.logging import (
+    configure_terminal_output_mirror,
+    log_states,
+)
+from voluntas.planning import generate_intentions_from_desires
+from voluntas.prompts import build_initial_belief_extraction_prompt
 from voluntas.schemas import (
     BeliefExtractionResult,
     BeliefSet,
@@ -31,17 +45,7 @@ from voluntas.schemas import (
     Intention,
     generate_desire_id,
 )
-from voluntas.belief_updates import update_beliefs_from_desire_extraction
-from voluntas.errors import is_validation_output_error
-from voluntas.logging import (
-    configure_terminal_output_mirror,
-    log_states,
-)
 from voluntas.usage import BDIUsageTracker
-from voluntas.prompts import build_initial_belief_extraction_prompt
-from voluntas.planning import generate_intentions_from_desires
-from voluntas.execution import execute_intentions
-from voluntas.cycle import bdi_cycle
 
 T = TypeVar("T")
 
@@ -70,6 +74,7 @@ class BDI(Agent, Generic[T]):
         *args,
         desires: Optional[List[str]] = None,
         intentions: Optional[List[str]] = None,
+        observation_tools: Sequence[Callable[..., Any]] = (),
         verbose: bool = False,
         log_file_path: Optional[str] = None,
         usage_tracker: Optional[BDIUsageTracker] = None,
@@ -84,6 +89,7 @@ class BDI(Agent, Generic[T]):
         self.active_intention: Intention | None = None
         self.initial_intention_guidance: List[str] = intentions or []
         self._initial_intention_guidance_consumed = False
+        self.observation_tools = tuple(observation_tools)
         self.verbose = verbose
         self.log_file_path = log_file_path
         self.usage_tracker = usage_tracker
@@ -108,34 +114,41 @@ class BDI(Agent, Generic[T]):
                 priority=0.5,
             )
             self.desires.append(desire)
-        log_states(self, ["desires"])
+        if self.verbose:
+            log_states(self, ["desires"])
 
     async def extract_beliefs_from_desires(self) -> None:
-        """Extract factual information from desire descriptions and add to beliefs.
-
-        This method analyzes desire descriptions to extract concrete facts that should
-        be recorded as initial beliefs, avoiding the need to rediscover this information
-        during execution.
-        """
+        """Ground the initial beliefs in the request and any read-only observations."""
         if not self.desires:
             return
 
         desires_text = "\n".join([f"- {d.description}" for d in self.desires])
 
-        belief_extraction_prompt = build_initial_belief_extraction_prompt(desires_text)
+        belief_extraction_prompt = build_initial_belief_extraction_prompt(
+            desires_text, can_observe=bool(self.observation_tools)
+        )
 
         try:
-            extraction_result = await self.run(
-                belief_extraction_prompt, output_type=BeliefExtractionResult
+            extraction_result = await deliberate(
+                self,
+                belief_extraction_prompt,
+                output_type=BeliefExtractionResult,
+                tools=self.observation_tools,
             )
 
+            if self.verbose:
+                log_operations(extraction_result)
             if (
                 extraction_result
                 and extraction_result.output
                 and extraction_result.output.beliefs
             ):
                 update_stats = await update_beliefs_from_desire_extraction(
-                    self, extraction_result.output.beliefs
+                    self,
+                    extraction_result.output.beliefs,
+                    source="initial_observations"
+                    if self.observation_tools
+                    else "desire_description",
                 )
 
                 if self.verbose:
@@ -153,7 +166,8 @@ class BDI(Agent, Generic[T]):
                     )
             else:
                 print(
-                    f"{bcolors.WARNING}Could not extract beliefs from desires: {e}{bcolors.ENDC}"
+                    f"{bcolors.WARNING}Could not extract beliefs from desires: {e}{bcolors.ENDC}",
+                    file=sys.stderr,
                 )
 
     def _initialize_log_file(self) -> None:

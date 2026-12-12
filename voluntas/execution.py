@@ -4,23 +4,21 @@ This module handles executing individual steps of intentions, analyzing outcomes
 and extracting beliefs from execution results.
 """
 
-from typing import TYPE_CHECKING, Optional, Dict, List, Any
+import json
+import sys
+import traceback
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import Enum
-import traceback
-import json
 from types import SimpleNamespace
+from typing import TYPE_CHECKING, Any, Dict, List, Optional
 
 from voluntas._utils import bcolors
-from voluntas.schemas import (
-    PlanStep,
-    BeliefExtractionResult,
-    StepAssessmentResult,
-)
-from voluntas.errors import is_validation_output_error
+from voluntas.audit import brief, log_operations, statement
 from voluntas.belief_updates import update_beliefs_from_step_extraction
-from voluntas.logging import log_states, format_beliefs_for_context
+from voluntas.deliberation import deliberate, step_observations
+from voluntas.errors import is_validation_output_error
+from voluntas.logging import format_beliefs_for_context, log_states
 from voluntas.monitoring import generate_history_context
 from voluntas.prompts import (
     build_descriptive_execution_prompt,
@@ -28,10 +26,16 @@ from voluntas.prompts import (
     build_step_belief_extraction_prompt,
     build_tool_execution_prompt,
 )
+from voluntas.schemas import (
+    BeliefExtractionResult,
+    PlanStep,
+    StepAssessmentResult,
+)
 from voluntas.state_transitions import complete_intention_and_update_desire
 
 if TYPE_CHECKING:
     from pydantic_ai.agent import AgentRunResult
+
     from voluntas.agent import BDI
 
 # Fixed retry configuration - opinionated approach
@@ -70,13 +74,17 @@ class StepRetryContext:
     failure_history: List[Dict[str, Any]] = field(default_factory=list)
 
     def record_failure(
-        self, result_output: str, beliefs_extracted: List[Dict[str, Any]]
+        self,
+        result_output: str,
+        beliefs_extracted: List[Dict[str, Any]],
+        assessment: StepAssessmentResult | None = None,
     ):
         """Record a failed attempt with its beliefs."""
         self.failure_history.append(
             {
                 "attempt": self.attempt_number,
                 "result": result_output,
+                "assessment": assessment,
                 "beliefs": beliefs_extracted,
                 "timestamp": datetime.now().isoformat(),
             }
@@ -118,13 +126,14 @@ async def extract_relevant_beliefs_from_result(
         result.output if result else "No result",
         step_success,
         format_beliefs_for_context(agent),
+        observations=step_observations(result),
     )
 
     extracted_beliefs = []
 
     try:
-        extraction_result = await agent.run(
-            belief_extraction_prompt, output_type=BeliefExtractionResult
+        extraction_result = await deliberate(
+            agent, belief_extraction_prompt, output_type=BeliefExtractionResult
         )
 
         if (
@@ -157,7 +166,8 @@ async def extract_relevant_beliefs_from_result(
         else:
             # Unexpected error - show more detail
             print(
-                f"{bcolors.WARNING}  Belief extraction failed: {extract_e}{bcolors.ENDC}"
+                f"{bcolors.WARNING}  Belief extraction failed: {extract_e}{bcolors.ENDC}",
+                file=sys.stderr,
             )
             if agent.verbose:
                 traceback.print_exc()
@@ -184,9 +194,10 @@ async def analyze_step_outcome_and_update_beliefs(
     if agent.verbose:
         print(f"{bcolors.SYSTEM}  Analyzing step outcome...{bcolors.ENDC}")
     if not result:
-        print(
-            f"{bcolors.WARNING}  Analysis: Step failed - No result returned.{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(
+                f"{bcolors.WARNING}  Analysis: Step failed - No result returned.{bcolors.ENDC}"
+            )
         return False
 
     if agent.verbose:
@@ -213,77 +224,28 @@ async def analyze_step_outcome_and_update_beliefs(
         history_context,
     )
 
-    step_success = False
+    # An unavailable assessment is neither a domain obstacle nor success.
+    intention.last_step_assessment = None
     try:
-        assessment_result = await agent.run(
-            assessment_prompt, output_type=StepAssessmentResult
+        response = await deliberate(
+            agent, assessment_prompt, output_type=StepAssessmentResult
         )
-        if (
-            assessment_result
-            and assessment_result.output
-            and assessment_result.output.success
-        ):
-            if agent.verbose:
-                print(
-                    f"{bcolors.SYSTEM}  LLM Assessment: Step SUCCEEDED.{bcolors.ENDC}"
-                )
-                if assessment_result.output.reason:
-                    print(
-                        f"{bcolors.SYSTEM}  Reason: {assessment_result.output.reason}{bcolors.ENDC}"
-                    )
-            step_success = True
+        if response and isinstance(response.output, StepAssessmentResult):
+            intention.last_step_assessment = response.output
         else:
-            reason = (
-                assessment_result.output.reason
-                if (
-                    assessment_result
-                    and assessment_result.output
-                    and assessment_result.output.reason
-                )
-                else "No assessment result or negative assessment"
-            )
+            print("Step assessment returned no valid verdict.", file=sys.stderr)
+    except Exception as error:
+        print(f"Step assessment failed: {error}", file=sys.stderr)
+
+    assessment = intention.last_step_assessment
+    step_success = assessment is not None and assessment.status == "SUCCEEDED"
+    if assessment is not None:
+        if not step_success:
+            print(f"INTENTION [{assessment.status}] {statement(assessment.reason)}")
+        elif agent.verbose:
             print(
-                f"{bcolors.WARNING}  LLM Assessment: Step FAILED. Reason: {reason}{bcolors.ENDC}"
+                f"STEP ASSESSMENT [{assessment.status}] {statement(assessment.reason)}"
             )
-            step_success = False
-
-    except Exception as assess_e:
-        print(
-            f"{bcolors.FAIL}  Error during LLM success assessment: {assess_e}{bcolors.ENDC}"
-        )
-
-        # INTELLIGENT FALLBACK: Don't default to failure
-        # For tool calls, check if the result contains error indicators
-        if step.is_tool_call and result and result.output:
-            error_indicators = [
-                "error",
-                "exception",
-                "failed to",
-                "could not",
-                "not found",
-                "does not exist",
-            ]
-            result_lower = result.output.lower()
-
-            has_error = any(indicator in result_lower for indicator in error_indicators)
-            has_substantial_output = len(result.output) > 50
-
-            if not has_error and has_substantial_output:
-                print(
-                    f"{bcolors.SYSTEM}  Fallback: Tool call returned substantial data without errors - marking as SUCCESS.{bcolors.ENDC}"
-                )
-                step_success = True
-            else:
-                print(
-                    f"{bcolors.WARNING}  Fallback: Tool call appears to have failed - marking as FAILURE.{bcolors.ENDC}"
-                )
-                step_success = False
-        else:
-            # For non-tool calls, default to failure since we can't assess
-            print(
-                f"{bcolors.WARNING}  Fallback: Cannot assess non-tool step - marking as FAILURE.{bcolors.ENDC}"
-            )
-            step_success = False
 
     # --- Belief Extraction ---
     # Extract beliefs from the step result regardless of success/failure
@@ -296,9 +258,8 @@ async def analyze_step_outcome_and_update_beliefs(
     # Update the belief set with extracted beliefs
     if extracted_beliefs:
         plan = intention.active_plan
-        print(
-            f"{bcolors.BELIEF}  Processing {len(extracted_beliefs)} extracted belief(s).{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(f"  Processing {len(extracted_beliefs)} extracted belief(s).")
         update_stats = await update_beliefs_from_step_extraction(
             agent,
             extracted_beliefs,
@@ -329,6 +290,8 @@ def _build_retry_context(retry_ctx: StepRetryContext) -> str:
     lines = ["", "", "PREVIOUS ATTEMPT FAILURES:"]
     for failure in retry_ctx.failure_history:
         lines.append(f"- Attempt {failure['attempt'] + 1}: {failure['result']}")
+        if assessment := failure.get("assessment"):
+            lines.append(f"  {assessment.status}: {assessment.reason}")
         if failure["beliefs"]:
             lines.append(f"  Beliefs learned: {json.dumps(failure['beliefs'])}")
     lines.append("")
@@ -431,9 +394,9 @@ async def _run_step_attempt(
         step_result = await agent.run(tool_prompt)
         extracted_tool_output = _extract_latest_tool_result_content(step_result)
         effective_output = extracted_tool_output or step_result.output
-        print(
-            f"{bcolors.SYSTEM}  Tool '{current_step.tool_name}' result: {effective_output}{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            log_operations(step_result)
+            print(f"  Tool '{current_step.tool_name}' result: {effective_output}")
         _log_tool_debug_messages(agent, step_result)
         return SimpleNamespace(output=effective_output)
 
@@ -442,14 +405,26 @@ async def _run_step_attempt(
             f"{bcolors.SYSTEM}  Executing descriptive step via self.run: {current_step.description}{bcolors.ENDC}"
         )
 
+    intention = agent.active_intention
+    request = next(
+        (
+            d.description
+            for d in agent.desires
+            if intention and d.id == intention.desire_id
+        ),
+        "",
+    )
     enhanced_prompt = build_descriptive_execution_prompt(
         beliefs_context,
         retry_context,
         current_step.description,
         is_retry,
+        original_request=request,
     )
     step_result = await agent.run(enhanced_prompt)
     if agent.verbose:
+        log_operations(step_result)
+        _log_tool_debug_messages(agent, step_result)
         print(f"{bcolors.SYSTEM}  Step result: {step_result.output}{bcolors.ENDC}")
 
     return step_result
@@ -461,7 +436,10 @@ def _handle_step_execution_exception(
     current_step: PlanStep,
     error: Exception,
 ) -> None:
-    print(f"{bcolors.FAIL}Exception during step execution: {error}{bcolors.ENDC}")
+    print(
+        f"{bcolors.FAIL}Exception during step execution: {error}{bcolors.ENDC}",
+        file=sys.stderr,
+    )
     traceback.print_exc()
 
     plan = intention.active_plan
@@ -471,9 +449,10 @@ def _handle_step_execution_exception(
         _snapshot_beliefs(agent),
     )
 
-    print(
-        f"{bcolors.WARNING}  Plan marked failed after exception; plan-level reconsideration will decide whether to continue, repair, replace, or fail the Desire.{bcolors.ENDC}"
-    )
+    if agent.verbose:
+        print(
+            f"{bcolors.WARNING}  Plan marked failed after exception; plan-level reconsideration will decide whether to continue, repair, replace, or fail the Desire.{bcolors.ENDC}"
+        )
 
 
 async def _run_step_with_retries(
@@ -493,14 +472,17 @@ async def _run_step_with_retries(
 
     while True:
         if retry_ctx.is_retry():
+            print("INTENTION [RETRYING]")
             attempt_label = (
                 f"(Attempt {retry_ctx.attempt_number + 1}/{MAX_STEP_RETRIES + 1})"
             )
-            print(
-                f"{bcolors.WARNING}  Retrying Plan Step {plan.current_step_index + 1} {attempt_label}{bcolors.ENDC}"
-            )
+            if agent.verbose:
+                print(
+                    f"{bcolors.WARNING}  Retrying Plan Step {plan.current_step_index + 1} {attempt_label}{bcolors.ENDC}"
+                )
 
         try:
+            intention.last_step_assessment = None
             step_result = await _run_step_attempt(agent, current_step, retry_ctx)
             extracted_beliefs: List[Dict[str, Any]] = []
             step_succeeded = await analyze_step_outcome_and_update_beliefs(
@@ -511,31 +493,36 @@ async def _run_step_with_retries(
             )
 
             if step_succeeded:
-                print(
-                    f"{bcolors.INTENTION}  Plan Step {plan.current_step_index + 1} successful{' after retry' if retry_ctx.is_retry() else ''}.{bcolors.ENDC}"
-                )
                 break
 
             retry_ctx.record_failure(
                 result_output=step_result.output if step_result else "No result",
                 beliefs_extracted=extracted_beliefs,
+                assessment=intention.last_step_assessment,
             )
             retry_ctx.attempt_number += 1
 
             if retry_ctx.should_retry():
-                print(
-                    f"{bcolors.WARNING}  Plan Step {plan.current_step_index + 1} failed. Auto-retry enabled (attempt {retry_ctx.attempt_number + 1}/{MAX_STEP_RETRIES + 1}).{bcolors.ENDC}"
-                )
+                if agent.verbose:
+                    print(
+                        f"{bcolors.WARNING}  Plan Step {plan.current_step_index + 1} failed. Auto-retry enabled (attempt {retry_ctx.attempt_number + 1}/{MAX_STEP_RETRIES + 1}).{bcolors.ENDC}"
+                    )
                 continue
 
-            print(
-                f"{bcolors.WARNING}  Plan Step {plan.current_step_index + 1} failed after {retry_ctx.attempt_number} retries. Escalating...{bcolors.ENDC}"
-            )
+            if agent.verbose:
+                print(
+                    f"{bcolors.WARNING}  Plan Step {plan.current_step_index + 1} failed after {retry_ctx.attempt_number} retries. Escalating...{bcolors.ENDC}"
+                )
             break
 
         except Exception as error:
             _handle_step_execution_exception(agent, intention, current_step, error)
-            return None, False, retry_ctx, ExecutionOutcome(ExecutionOutcomeKind.EXCEPTION)
+            return (
+                None,
+                False,
+                retry_ctx,
+                ExecutionOutcome(ExecutionOutcomeKind.EXCEPTION),
+            )
 
     return step_result, step_succeeded, retry_ctx, None
 
@@ -549,16 +536,14 @@ async def _handle_successful_step(
     )
 
     if completed:
-        print(
-            f"{bcolors.INTENTION}Completed final step. Intention for desire '{intention.desire_id}' finished.{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(f"PLAN [COMPLETED] {len(plan.steps)}/{len(plan.steps)} steps")
         await complete_intention_and_update_desire(agent, intention)
         return ExecutionOutcome(ExecutionOutcomeKind.PLAN_COMPLETED)
-    log_states(
-        agent,
-        types=["intentions"],
-        message=f"Plan for desire '{intention.desire_id}' advanced to Plan Step {plan.current_step_index + 1}",
-    )
+    if agent.verbose:
+        print(
+            f"PLAN [ACTIVE] Next step {plan.current_step_index + 1}/{len(plan.steps)}"
+        )
     return ExecutionOutcome(ExecutionOutcomeKind.STEP_SUCCEEDED)
 
 
@@ -570,19 +555,20 @@ async def _handle_failed_step(
     retry_ctx: StepRetryContext,
 ) -> ExecutionOutcome:
     plan = intention.active_plan
-    print(
-        f"{bcolors.WARNING}  Plan Step {plan.current_step_index + 1} failed analysis after {retry_ctx.attempt_number} attempt(s). Intention progress paused.{bcolors.ENDC}"
-    )
-
-    log_states(agent, ["beliefs"])
+    if agent.verbose:
+        print(
+            f"{bcolors.WARNING}  Plan Step {plan.current_step_index + 1} failed analysis after {retry_ctx.attempt_number} attempt(s). Intention progress paused.{bcolors.ENDC}"
+        )
+        log_states(agent, ["beliefs"])
     plan.record_failure(
         current_step,
         step_result.output if step_result else "No result",
         _snapshot_beliefs(agent),
     )
-    print(
-        f"{bcolors.WARNING}  Plan marked failed; plan-level reconsideration will decide whether to continue, repair, replace, or fail the Desire.{bcolors.ENDC}"
-    )
+    if agent.verbose:
+        print(
+            f"{bcolors.WARNING}  Plan marked failed; plan-level reconsideration will decide whether to continue, repair, replace, or fail the Desire.{bcolors.ENDC}"
+        )
     return ExecutionOutcome(ExecutionOutcomeKind.STEP_FAILED)
 
 
@@ -598,25 +584,36 @@ async def execute_intentions(agent: "BDI") -> ExecutionOutcome:
         The outcome of executing the current plan step.
     """
     if agent.active_intention is None:
-        print(f"{bcolors.SYSTEM}No intentions to execute.{bcolors.ENDC}")
+        if agent.verbose:
+            print(f"{bcolors.SYSTEM}No intentions to execute.{bcolors.ENDC}")
         return ExecutionOutcome(ExecutionOutcomeKind.NO_INTENTION)
 
     intention = agent.active_intention
     plan = intention.active_plan
     if plan.is_complete():
         plan.mark_completed()
-        print(
-            f"{bcolors.INTENTION}Intention for desire '{intention.desire_id}' already completed (found in execute_intentions).{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(
+                f"{bcolors.INTENTION}Intention for desire '{intention.desire_id}' already completed (found in execute_intentions).{bcolors.ENDC}"
+            )
         await complete_intention_and_update_desire(agent, intention)
         return ExecutionOutcome(ExecutionOutcomeKind.PLAN_COMPLETED)
 
     current_step = plan.current_step()
     if current_step is None:
         raise RuntimeError("Active Plan has no current step")
+    desire = next((d for d in agent.desires if d.id == intention.desire_id), None)
+    if desire:
+        print(
+            f"DESIRE [{desire.status.name}] {statement(desire.understood_as or desire.description)}"
+        )
     print(
-        f"{bcolors.INTENTION}Executing Desire '{intention.desire_id}' | Intention '{intention.description or '(no description)'}' | Plan status '{plan.status.value}' | Plan Step {plan.current_step_index + 1}/{len(plan.steps)}: {current_step.description}{bcolors.ENDC}"
+        f"INTENTION [ACTIVE] {statement(intention.description or current_step.description)}"
     )
+    if agent.verbose:
+        print(
+            f"EXECUTION [Step {plan.current_step_index + 1}/{len(plan.steps)}] {brief(current_step.description)}"
+        )
 
     (
         step_result,

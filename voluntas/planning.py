@@ -5,18 +5,20 @@ Intention is executed as one descriptive step, letting the execution agent use
 tools and reconcile outcomes without pre-expanding a brittle detailed plan.
 """
 
+import sys
 from typing import TYPE_CHECKING
 
 from voluntas._utils import bcolors
-from voluntas.schemas import (
-    Intention,
-    PlanningDecision,
-    DesireStatus,
-    Plan,
-    PlanStep,
-)
+from voluntas.deliberation import deliberate
 from voluntas.logging import log_states
 from voluntas.prompts import build_planning_stage1_prompt
+from voluntas.schemas import (
+    DesireStatus,
+    Intention,
+    Plan,
+    PlanningDecision,
+    PlanStep,
+)
 from voluntas.state_transitions import update_desire_status
 
 if TYPE_CHECKING:
@@ -44,17 +46,22 @@ async def generate_intentions_from_desires(agent: "BDI") -> None:
         agent: The BDI agent instance
     """
     if not agent.desires:
-        print(f"{bcolors.SYSTEM}No desires to generate intentions from.{bcolors.ENDC}")
+        if agent.verbose:
+            print(
+                f"{bcolors.SYSTEM}No desires to generate intentions from.{bcolors.ENDC}"
+            )
         return
     if agent.active_intention is not None:
-        print(
-            f"{bcolors.SYSTEM}Intentions already exist, skipping generation.{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(
+                f"{bcolors.SYSTEM}Intentions already exist, skipping generation.{bcolors.ENDC}"
+            )
         return
 
     pending_desires = [d for d in agent.desires if d.status is DesireStatus.PENDING]
     if not pending_desires:
-        print(f"{bcolors.SYSTEM}No pending desires to plan for.{bcolors.ENDC}")
+        if agent.verbose:
+            print(f"{bcolors.SYSTEM}No pending desires to plan for.{bcolors.ENDC}")
         return
 
     if agent.verbose:
@@ -85,9 +92,10 @@ async def generate_intentions_from_desires(agent: "BDI") -> None:
 
     if use_explicit_intentions:
         agent._initial_intention_guidance_consumed = True
-        print(
-            f"{bcolors.SYSTEM}Using first explicit intention provided by user (skipping planning LLM).{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(
+                f"{bcolors.SYSTEM}Using first explicit intention provided by user (skipping planning LLM).{bcolors.ENDC}"
+            )
         decision = PlanningDecision(
             desire_id=pending_desires[0].id,
             description=agent.initial_intention_guidance[0],
@@ -97,9 +105,7 @@ async def generate_intentions_from_desires(agent: "BDI") -> None:
     else:
         # No explicit intentions - generate high-level intentions via LLM.
         if agent.verbose:
-            print(
-                f"{bcolors.SYSTEM}Generating high-level intentions...{bcolors.ENDC}"
-            )
+            print(f"{bcolors.SYSTEM}Generating high-level intentions...{bcolors.ENDC}")
         intention_guidance_text = (
             "\n".join(f"- {item}" for item in agent.initial_intention_guidance)
             if agent.initial_intention_guidance
@@ -111,37 +117,41 @@ async def generate_intentions_from_desires(agent: "BDI") -> None:
             intention_guidance_text,
         )
         try:
-            stage1_result = await agent.run(
-                prompt_stage1, output_type=PlanningDecision
+            stage1_result = await deliberate(
+                agent, prompt_stage1, output_type=PlanningDecision
             )
             if not stage1_result or not stage1_result.output:
                 print(
-                    f"{bcolors.FAIL}Intention generation failed: No planning decision generated.{bcolors.ENDC}"
+                    f"{bcolors.FAIL}Intention generation failed: No planning decision generated.{bcolors.ENDC}",
+                    file=sys.stderr,
                 )
                 return
             decision = stage1_result.output
 
         except Exception as e:
             print(
-                f"{bcolors.FAIL}Intention generation failed: Error during LLM call: {e}{bcolors.ENDC}"
+                f"{bcolors.FAIL}Intention generation failed: Error during LLM call: {e}{bcolors.ENDC}",
+                file=sys.stderr,
             )
             return
 
     if decision.desire_id not in {desire.id for desire in pending_desires}:
-        print(
-            f"{bcolors.FAIL}Planning decision targeted a Desire that is not pending.{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(
+                f"{bcolors.FAIL}Planning decision targeted a Desire that is not pending.{bcolors.ENDC}"
+            )
         return
 
+    selected = next(d for d in pending_desires if d.id == decision.desire_id)
+    selected.understood_as = decision.objective
     final_intention = _build_intention(decision)
 
     # --- Update Agent State ---
     agent.active_intention = final_intention
     update_desire_status(agent, final_intention.desire_id, DesireStatus.ACTIVE)
-    print(
-        f"{bcolors.SYSTEM}Intention generation complete. Updated agent with one high-level intention.{bcolors.ENDC}"
-    )
-    log_states(agent, ["intentions"])
+    if agent.verbose:
+        print(f"{bcolors.SYSTEM}Intention generation complete.{bcolors.ENDC}")
+        log_states(agent, ["intentions"])
 
 
 __all__ = [

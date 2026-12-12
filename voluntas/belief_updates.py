@@ -6,6 +6,8 @@ from textwrap import dedent
 from typing import TYPE_CHECKING, Any, Dict, Iterable, Literal, Tuple, cast
 
 from voluntas._utils import bcolors
+from voluntas.audit import log_belief_changes
+from voluntas.deliberation import deliberate
 from voluntas.errors import is_validation_output_error
 from voluntas.schemas.belief_schemas import BatchBeliefResolutionResult
 
@@ -177,7 +179,9 @@ async def _llm_resolve_belief_updates_batch(
     )
 
     try:
-        result = await agent.run(prompt, output_type=BatchBeliefResolutionResult)
+        result = await deliberate(
+            agent, prompt, output_type=BatchBeliefResolutionResult
+        )
         if not result or not result.output:
             return {}
 
@@ -360,7 +364,10 @@ async def _apply_belief_batch(
 
 
 async def update_beliefs_from_desire_extraction(
-    agent: "BDI", beliefs: Iterable["ExtractedBelief"]
+    agent: "BDI",
+    beliefs: Iterable["ExtractedBelief"],
+    *,
+    source: str = "desire_description",
 ) -> BeliefStats:
     """Apply beliefs extracted from initial desire descriptions."""
     prepared = (
@@ -368,11 +375,13 @@ async def update_beliefs_from_desire_extraction(
             "name": belief.name,
             "value": belief.value,
             "certainty": belief.certainty,
-            "source": "desire_description",
+            "source": source,
         }
         for belief in beliefs
     )
+    before = _current_belief_value_map(agent)
     stats, _ = await _apply_belief_batch(agent, prepared)
+    log_belief_changes(before, agent.beliefs.beliefs)
     return stats
 
 
@@ -389,7 +398,9 @@ async def update_beliefs_from_step_extraction(
         }
         for belief in beliefs
     )
+    before = _current_belief_value_map(agent)
     stats, _ = await _apply_belief_batch(agent, prepared)
+    log_belief_changes(before, agent.beliefs.beliefs)
     return stats
 
 

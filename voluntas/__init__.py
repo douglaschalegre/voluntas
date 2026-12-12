@@ -16,6 +16,7 @@ __version__ = "0.1.3"
 
 # Main agent class
 from voluntas.agent import BDI
+from voluntas.audit import ToolObservation
 from voluntas.usage import BDIUsageTracker
 
 # Core schemas (most commonly used)
@@ -38,6 +39,7 @@ from voluntas.schemas import (
 __all__ = [
     # Agent
     "BDI",
+    "ToolObservation",
     "BDIUsageTracker",
     "__version__",
     # Core schemas

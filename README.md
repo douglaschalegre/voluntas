@@ -85,6 +85,60 @@ The framework supports MCP servers through the Pydantic AI integration passed
 to `BDI`. `BDIUsageTracker` aggregates usage across runs for a final execution
 summary.
 
+## Reading an execution trace
+
+The default cycle report uses three labels. `BELIEF` records what the agent
+takes to be true, including reported choices and their stated reasons.
+`DESIRE` shows the goal as understood at deliberation time. `INTENTION`
+describes the commitment adopted to pursue that goal. The original request
+remains available to the executor and to the desire satisfaction check.
+`ACHIEVED` is the agent's judgment. Verify artifacts separately.
+
+The existing step and desire assessments return a validated `status` and a
+nonempty `reason`. These replace the old `success` and `satisfied` response
+fields. No separate call generates trace labels.
+
+- The step assessor returns `SUCCEEDED`, `INCOMPLETE` or `BLOCKED`.
+  Only a concrete obstacle warrants `BLOCKED`. Partial work or insufficient
+  evidence warrants `INCOMPLETE`. Both use the existing retry policy.
+  The intention keeps its latest step assessment. Successful steps advance
+  the plan and their verdict is visible in verbose mode.
+- The desire assessor returns `ACHIEVED` or `UNSATISFIED`. An unsatisfied
+  desire stays active while its intention is retained. The desire stores
+  the latest assessment separately from its lifecycle status.
+- The controller reports actual belief changes, activation, retries,
+  retention and completion. Missing assessments are reported on stderr.
+  They cannot establish success, a blockage or an unsatisfied desire.
+
+Pass trusted read-only functions in `BDI(..., observation_tools=[...])` to
+let the initial belief extraction inspect external instructions. This happens
+on the first cycle when the belief set starts empty. The model may request
+evidence before it chooses an intention. Registered execution tools are
+available when the agent carries out the step. Structured judgments do not
+use those tools.
+
+After a step, the belief extractor receives the executor's report and up to
+2,000 characters from each of its last four text tool returns. Each update
+shows up to three changed beliefs, prioritizing revisions. File locations
+and additional changes can remain in memory without appearing in the trace.
+Review traces before sharing them as they may contain task data.
+
+Set `verbose=True` for tool diagnostics, plan progress and state snapshots.
+A tool may supply evidence without adding text to the model's response.
+
+```python
+from pydantic_ai.messages import ToolReturn
+from voluntas import ToolObservation
+
+# After a tool has confirmed that it created the file
+return_value = ToolReturn(
+    "Report saved",
+    metadata=ToolObservation("OK", "Saved report", ("CREATED report.md",)),
+)
+```
+
+Without this metadata, a tool return is labeled `RETURNED` in diagnostics.
+
 ## Development
 
 Clone the repository and install development dependencies with uv:

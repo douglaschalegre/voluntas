@@ -12,6 +12,15 @@ npm-debug.log*
 yarn-debug.log*
 yarn-error.log*
 
+# Local runs and temporary artifacts
+/output/
+/tmp/
 bdi_agent_log.md
+stdout.log
+stderr.log
+
+# Test and lint artifacts
+.pytest_cache/
+.ruff_cache/
 .coverage
 htmlcov/

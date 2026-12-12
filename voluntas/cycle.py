@@ -7,11 +7,15 @@ deliberation, intention generation, execution, and plan monitoring.
 from typing import TYPE_CHECKING
 
 from voluntas._utils import bcolors
-from voluntas.schemas import DesireStatus
+from voluntas.execution import (
+    ExecutionOutcome,
+    ExecutionOutcomeKind,
+    execute_intentions,
+)
 from voluntas.logging import log_states
-from voluntas.planning import generate_intentions_from_desires
-from voluntas.execution import ExecutionOutcome, ExecutionOutcomeKind, execute_intentions
 from voluntas.monitoring import reconsider_current_intention
+from voluntas.planning import generate_intentions_from_desires
+from voluntas.schemas import DesireStatus
 from voluntas.state_transitions import all_desires_terminal
 
 if TYPE_CHECKING:
@@ -49,32 +53,34 @@ async def bdi_cycle(agent: "BDI") -> str:
         - "stopped": No pending work remains
     """
     agent.cycle_count += 1
+    print(f"\n--- BDI Cycle {agent.cycle_count} ---")
 
     if agent.active_intention is None and all_desires_terminal(agent):
-        print(
-            f"{bcolors.SYSTEM}All known desires are terminal and no intentions remain. Stopping cleanly.{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(
+                f"{bcolors.SYSTEM}All known desires are terminal and no intentions remain. Stopping cleanly.{bcolors.ENDC}"
+            )
+            log_states(
+                agent,
+                types=["beliefs", "desires", "intentions"],
+                message="States after BDI cycle (terminal)",
+            )
+        return "terminal"
+
+    # Ground the first intention in the request and available observations.
+    if agent.cycle_count == 1 and not agent.beliefs.beliefs and agent.desires:
+        if agent.verbose:
+            print(
+                f"{bcolors.SYSTEM}First cycle: Extracting initial beliefs from desire descriptions...{bcolors.ENDC}"
+            )
+        await agent.extract_beliefs_from_desires()
+
+    if agent.verbose:
         log_states(
             agent,
             types=["beliefs", "desires", "intentions"],
-            message="States after BDI cycle (terminal)",
+            message="States before starting BDI cycle",
         )
-        return "terminal"
-
-    # Extract beliefs from desires on first cycle (before any execution)
-    # This ensures factual information in desire descriptions is available as beliefs
-    if agent.cycle_count == 1 and not agent.beliefs.beliefs and agent.desires:
-        print(
-            f"{bcolors.SYSTEM}First cycle: Extracting initial beliefs from desire descriptions...{bcolors.ENDC}"
-        )
-        await agent.extract_beliefs_from_desires()
-
-    log_states(
-        agent,
-        types=["beliefs", "desires", "intentions"],
-        message="States before starting BDI cycle",
-    )
-    print(f"{bcolors.SYSTEM}\n--- BDI Cycle Start ---{bcolors.ENDC}")
 
     # 1. Belief Update (Triggered by Action Outcomes)
     # Beliefs are updated within analyze_step_outcome_and_update_beliefs
@@ -97,22 +103,25 @@ async def bdi_cycle(agent: "BDI") -> str:
     # 3. Intention Generation (if needed)
     # If we have active/pending desires but no intentions queued, generate them.
     if active_desires and agent.active_intention is None:
-        print(
-            f"{bcolors.SYSTEM}No current intentions, but active/pending desires exist. Generating intentions...{bcolors.ENDC}"
-        )
+        if agent.verbose:
+            print(
+                f"{bcolors.SYSTEM}No current intentions, but active/pending desires exist. Generating intentions...{bcolors.ENDC}"
+            )
         await generate_intentions_from_desires(agent)
     else:
         if agent.verbose:
             print(f"{bcolors.INTENTION}Current Intentions:{bcolors.ENDC}")
             log_states(agent, ["intentions"])
         if agent.active_intention is None:
-            print(
-                f"{bcolors.SYSTEM}No intentions pending and no active desires require new ones.{bcolors.ENDC}"
-            )
+            if agent.verbose:
+                print(
+                    f"{bcolors.SYSTEM}No intentions pending and no active desires require new ones.{bcolors.ENDC}"
+                )
 
-            print(
-                f"{bcolors.SYSTEM}Agent is idle with no pending work. Stopping.{bcolors.ENDC}"
-            )
+            if agent.verbose:
+                print(
+                    f"{bcolors.SYSTEM}Agent is idle with no pending work. Stopping.{bcolors.ENDC}"
+                )
             return "stopped"
 
     # 4. Intention Execution (One Step)
@@ -120,43 +129,23 @@ async def bdi_cycle(agent: "BDI") -> str:
     if agent.active_intention is not None:
         outcome = await execute_intentions(agent)
     else:
-        print(f"{bcolors.SYSTEM}No intentions to execute this cycle.{bcolors.ENDC}")
+        if agent.verbose:
+            print(f"{bcolors.SYSTEM}No intentions to execute this cycle.{bcolors.ENDC}")
 
     # 5. Reconsideration (Plan Monitoring)
     # After executing a step (successfully or not), reconsider the current plan.
-    if agent.active_intention is not None:
-        if outcome.kind is ExecutionOutcomeKind.STEP_SUCCEEDED:
-            print(
-                f"{bcolors.SYSTEM}  Skipping reconsideration: Plan Step succeeded and Plan progress should continue.{bcolors.ENDC}"
-            )
-        # Only reconsider if the intention wasn't just completed/removed by execute_intentions
-        elif outcome.should_reconsider:
-            await reconsider_current_intention(agent)
-        else:
-            print(
-                f"{bcolors.SYSTEM}  Skipping reconsideration: Current intention just completed, removed, or has no steps.{bcolors.ENDC}"
-            )
-    else:
-        print(
-            f"{bcolors.SYSTEM}  Skipping reconsideration: No intentions remaining.{bcolors.ENDC}"
-        )
+    if agent.active_intention is not None and outcome.should_reconsider:
+        await reconsider_current_intention(agent)
 
-    if agent.active_intention is None and all_desires_terminal(agent):
-        print(f"{bcolors.SYSTEM}--- BDI Cycle End (terminal) ---{bcolors.ENDC}")
+    terminal = agent.active_intention is None and all_desires_terminal(agent)
+    if agent.verbose:
         log_states(
             agent,
             types=["beliefs", "desires", "intentions"],
-            message="States after BDI cycle (terminal)",
+            message="States after BDI cycle",
         )
+    if terminal:
         return "terminal"
-
-    print(f"{bcolors.SYSTEM}--- BDI Cycle End ---{bcolors.ENDC}")
-    log_states(
-        agent,
-        types=["beliefs", "desires", "intentions"],
-        message="States after BDI cycle",
-    )
-
     return "executed"
 
 

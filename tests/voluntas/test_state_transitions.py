@@ -40,7 +40,9 @@ async def test_satisfied_desire_releases_active_intention(stub_agent) -> None:
     intention = stub_agent.set_current_intention(
         desire_id=desire.id, step_descriptions=["final step"]
     )
-    stub_agent.queue_run_output(DesireSatisfactionResult(satisfied=True))
+    stub_agent.queue_run_output(
+        DesireSatisfactionResult(status="ACHIEVED", reason="Work completed.")
+    )
 
     satisfied = await complete_intention_and_update_desire(stub_agent, intention)
 
@@ -50,14 +52,18 @@ async def test_satisfied_desire_releases_active_intention(stub_agent) -> None:
 
 
 @pytest.mark.asyncio
-async def test_unsatisfied_completed_plan_retains_commitment_for_repair(stub_agent) -> None:
+async def test_unsatisfied_completed_plan_retains_commitment_for_repair(
+    stub_agent,
+) -> None:
     desire = stub_agent.add_desire(
         desire_id="unfinished", description="finish", status=DesireStatus.ACTIVE
     )
     intention = stub_agent.set_current_intention(
         desire_id=desire.id, step_descriptions=["attempt"]
     )
-    stub_agent.queue_run_output(DesireSatisfactionResult(satisfied=False))
+    stub_agent.queue_run_output(
+        DesireSatisfactionResult(status="UNSATISFIED", reason="Work outstanding.")
+    )
 
     satisfied = await complete_intention_and_update_desire(stub_agent, intention)
 
@@ -99,9 +105,7 @@ def test_fail_and_finalize_release_matching_active_intention(stub_agent) -> None
     final = stub_agent.set_current_intention(
         desire_id=done_desire.id, step_descriptions=["finish"]
     )
-    finalize_current_intention(
-        stub_agent, final, desire_status=DesireStatus.ACHIEVED
-    )
+    finalize_current_intention(stub_agent, final, desire_status=DesireStatus.ACHIEVED)
     assert done_desire.status is DesireStatus.ACHIEVED
     assert stub_agent.active_intention is None
     assert all_desires_terminal(stub_agent) is True

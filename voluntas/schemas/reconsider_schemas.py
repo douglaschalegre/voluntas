@@ -5,7 +5,7 @@ This module contains data models for plan reconsideration and validity assessmen
 
 from typing import Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from voluntas.schemas.plan_schemas import PlanStep
 
@@ -29,17 +29,24 @@ class ReconsiderResult(BaseModel):
 
 
 class StepAssessmentResult(BaseModel):
-    """Result of step success assessment."""
+    """A verdict about the current attempt, not the whole desire."""
 
-    success: bool
-    reason: str | None = None
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    status: Literal["SUCCEEDED", "INCOMPLETE", "BLOCKED"]
+    reason: str = Field(
+        min_length=1,
+        description="Evidence for this verdict, including any specific blocker.",
+    )
 
 
 class DesireSatisfactionResult(BaseModel):
-    """Result of desire satisfaction assessment after an intention completes."""
+    """Judgment of satisfaction, separate from the desire's lifecycle state."""
 
-    satisfied: bool
-    reason: str | None = None
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+    status: Literal["ACHIEVED", "UNSATISFIED"]
+    reason: str = Field(
+        min_length=1, description="Evidence of fulfillment or the unmet requirement."
+    )
 
 
 __all__ = [

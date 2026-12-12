@@ -33,13 +33,16 @@ async def test_failed_step_retry_reuses_analysis_extracted_beliefs(
     )
     for _ in range(execution.MAX_STEP_RETRIES + 1):
         stub_agent.queue_run_output(
-            StepAssessmentResult(success=False, reason="Still failed")
+            StepAssessmentResult(status="INCOMPLETE", reason="Still failed")
         )
 
-    step_result, step_succeeded, retry_ctx, early_return = (
-        await execution._run_step_with_retries(
-            stub_agent, intention, intention.active_plan.steps[0]
-        )
+    (
+        step_result,
+        step_succeeded,
+        retry_ctx,
+        early_return,
+    ) = await execution._run_step_with_retries(
+        stub_agent, intention, intention.active_plan.steps[0]
     )
 
     assert step_result is not None

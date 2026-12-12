@@ -1,4 +1,5 @@
 from collections import deque
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
@@ -18,6 +19,9 @@ class StubBDIAgent:
         self.run_calls = []
         self.cycle_count = 0
         self.extracted_beliefs_from_desires = False
+
+    def override(self, **kwargs):
+        return nullcontext()
 
     def add_desire(
         self,

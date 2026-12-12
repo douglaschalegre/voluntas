@@ -93,10 +93,10 @@ class ExtractedBelief(BaseModel):
     """Represents a belief extracted from a step execution result."""
 
     name: str = Field(
-        description="A concise identifier for the belief (e.g., 'git_repo_path', 'network_status', 'file_exists')"
+        description="Stable name of a fact about the task or its constraints."
     )
     value: str = Field(
-        description="The value or content of the belief (e.g., '/actual/path', 'offline', 'true')"
+        description="A concise statement of the supported fact or choice and its basis."
     )
     certainty: float = Field(
         ge=0.0,

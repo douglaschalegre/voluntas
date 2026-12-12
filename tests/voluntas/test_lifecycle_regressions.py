@@ -54,7 +54,7 @@ async def test_cycle_preserves_one_active_intention_through_write_and_verificati
 
     stub_agent.queue_run_output("implementation written")
     stub_agent.queue_run_output(
-        StepAssessmentResult(success=True, reason="write phase completed")
+        StepAssessmentResult(status="SUCCEEDED", reason="write phase completed")
     )
     stub_agent.queue_run_output(
         BeliefExtractionResult(beliefs=[], explanation="no new beliefs")
@@ -76,13 +76,15 @@ async def test_cycle_preserves_one_active_intention_through_write_and_verificati
 
     stub_agent.queue_run_output("verification passed")
     stub_agent.queue_run_output(
-        StepAssessmentResult(success=True, reason="verification phase completed")
+        StepAssessmentResult(status="SUCCEEDED", reason="verification phase completed")
     )
     stub_agent.queue_run_output(
         BeliefExtractionResult(beliefs=[], explanation="no new beliefs")
     )
     stub_agent.queue_run_output(
-        DesireSatisfactionResult(satisfied=True, reason="write and verification passed")
+        DesireSatisfactionResult(
+            status="ACHIEVED", reason="write and verification passed"
+        )
     )
 
     second_result = await cycle.bdi_cycle(stub_agent)
@@ -117,7 +119,9 @@ async def test_execute_intentions_batches_belief_resolution_from_step_extraction
     stub_agent.beliefs.upsert("repo_path", "/old/repo", "seed", certainty=0.8)
     stub_agent.beliefs.upsert("service_status", "offline", "seed", certainty=0.8)
     stub_agent.queue_run_output("result written in /tmp/repo and service is online")
-    stub_agent.queue_run_output(StepAssessmentResult(success=True, reason="progress"))
+    stub_agent.queue_run_output(
+        StepAssessmentResult(status="SUCCEEDED", reason="progress")
+    )
     stub_agent.queue_run_output(
         BeliefExtractionResult(
             beliefs=[

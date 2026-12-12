@@ -7,6 +7,8 @@ and their lifecycle status.
 import hashlib
 from typing import Optional, Callable
 from pydantic import BaseModel, Field
+
+from voluntas.schemas.reconsider_schemas import DesireSatisfactionResult
 from datetime import datetime
 from enum import Enum
 
@@ -42,10 +44,13 @@ class Desire(BaseModel):
 
     id: str
     description: str
+    # Preserve the original request for execution and satisfaction checks.
+    understood_as: str | None = None
     priority: float = Field(ge=0.0, le=1.0, default=0.5)
     status: DesireStatus = DesireStatus.PENDING
     created_at: float = Field(default_factory=lambda: datetime.now().timestamp())
     achieved_at: Optional[float] = None
+    last_assessment: DesireSatisfactionResult | None = None
 
     def update_status(self, new_status: DesireStatus, logger: Callable):
         self.status = new_status

@@ -37,7 +37,7 @@ async def test_execute_intentions_completed_intention_finalizes_desire(
     plan = intention.active_plan
     plan.current_step_index = len(plan.steps)
     stub_agent.queue_run_output(
-        DesireSatisfactionResult(satisfied=True, reason="Already complete")
+        DesireSatisfactionResult(status="ACHIEVED", reason="Already complete")
     )
 
     result = await execution.execute_intentions(stub_agent)
@@ -102,7 +102,7 @@ async def test_execute_intentions_success_completes_single_step(
     )
     stub_agent.queue_run_output("done")
     stub_agent.queue_run_output(
-        DesireSatisfactionResult(satisfied=True, reason="Step completed desire")
+        DesireSatisfactionResult(status="ACHIEVED", reason="Step completed desire")
     )
 
     result = await execution.execute_intentions(stub_agent)
@@ -187,17 +187,17 @@ async def test_analyze_step_outcome_non_tool_assessment_exception_falls_back_to_
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("tool_output", "expected_success"),
+    "tool_output",
     [
-        ("x" * 80, True),
-        ("error: file not found", False),
+        "x" * 80,
+        "error: file not found",
     ],
 )
-async def test_analyze_step_outcome_tool_assessment_exception_uses_output_fallback(
+async def test_tool_output_length_cannot_replace_missing_assessment(
     monkeypatch,
     stub_agent,
     tool_output,
-    expected_success,
+    capsys,
 ) -> None:
     desire = stub_agent.add_desire(
         desire_id="desire_tool_fallback",
@@ -226,7 +226,8 @@ async def test_analyze_step_outcome_tool_assessment_exception_uses_output_fallba
         SimpleNamespace(output=tool_output),
     )
 
-    assert succeeded is expected_success
+    assert succeeded is False
+    assert "INTENTION [" not in capsys.readouterr().out
 
 
 @pytest.mark.asyncio
@@ -243,7 +244,7 @@ async def test_analyze_step_outcome_extends_optional_belief_output(
         step_descriptions=["inspect repo"],
     )
     stub_agent.queue_run_output(
-        StepAssessmentResult(success=True, reason="inspection succeeded")
+        StepAssessmentResult(status="SUCCEEDED", reason="inspection succeeded")
     )
     stub_agent.queue_run_output(
         BeliefExtractionResult(
